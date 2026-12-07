@@ -23,6 +23,15 @@ STRIKE_BAND = int(os.getenv("STRIKE_BAND", "1"))  # ATM +/- 1 strike (3 strikes 
 ONE_ACTIVE_TRADE = os.getenv("ONE_ACTIVE_TRADE", "true").strip().lower() in {"1", "true", "yes"}
 DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() in {"1", "true", "yes"}
 
+TELEGRAM_BOT_TOKEN = os.getenv(
+    "TELEGRAM_BOT_TOKEN",
+    "8712576763:AAGkrKMCPaQgWe7i1Uy7Dx_uPHaBWjm536o",
+).strip()
+TELEGRAM_CHAT_ID = os.getenv(
+    "TELEGRAM_CHAT_ID",
+    "5111064278",
+).strip()
+
 _INSTRUMENT_CACHE = {"day": None, "index_token": "", "options": []}
 OPEN_POSITIONS = {}
 PREV_PRICES = {}
@@ -35,8 +44,68 @@ def _headers() -> dict:
     }
 
 
-def _in_market_hours() -> bool:
-    now = datetime.now(IST)
+def _send_telegram(message: str) -> None:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    trimmed = message[:3900] + ("\n... (truncated)" if len(message) > 3900 else "")
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": trimmed,
+            },
+            timeout=10,
+        )
+        if not resp.ok:
+            print(f"Telegram API warning ({resp.status_code}): {resp.text}", flush=True)
+    except Exception as exc:
+        print(f"Telegram send error: {exc}", flush=True)
+
+
+def _format_tick_message(now_ist: datetime, data: dict) -> str:
+    ts = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
+    status = data.get("status", "unknown")
+    mode_label = "DRY_RUN=true (Simulated)" if DRY_RUN else "DRY_RUN=false (Live Paper)"
+
+    if status != "tick_complete":
+        return f"NIFTY Bot Tick | {ts}\nStatus: {status}\nMode: {mode_label}"
+
+    lines = [
+        f"NIFTY Bot Tick | {ts}",
+        f"Mode: {mode_label} | Lot: {LOT_SIZE}",
+        f"NIFTY LTP: {data.get('nifty_ltp')} | Watched: {data.get('candidates_watched')}",
+        "--- Decisions ---",
+    ]
+
+    for item in data.get("results", []):
+        if "error" in item:
+            lines.append(f"ERR {item.get('contract')}: {item.get('error')}")
+            continue
+
+        if "selected_entry" in item:
+            entry = item["selected_entry"]
+            order_info = item.get("order")
+            lines.append(
+                f"SELECTED: {entry.get('action')} {entry.get('pos_key')} "
+                f"@ {entry.get('price')} qty={entry.get('order_qty')} | order={order_info}"
+            )
+            continue
+
+        sym = item.get("symbol") or item.get("contract")
+        price = item.get("price")
+        sig = item.get("signal")
+        order_info = item.get("order")
+        if order_info is not None:
+            lines.append(f"{sym} | {price} | sig={sig} | order={order_info}")
+        else:
+            lines.append(f"{sym} | {price} | sig={sig}")
+
+    return "\n".join(lines)
+
+
+def _in_market_hours(now_ist: datetime | None = None) -> bool:
+    now = now_ist or datetime.now(IST)
     if now.weekday() >= 5:
         return False
     mins = now.hour * 60 + now.minute
@@ -198,10 +267,13 @@ def health():
 
 @app.route("/tick", methods=["GET", "POST"])
 def tick():
+    now_ist = datetime.now(IST)
     if not API_KEY:
         return jsonify({"error": "MEGABULL_API_KEY is missing"}), 400
-    if not _in_market_hours():
-        return jsonify({"status": "outside_market_hours"})
+    if not _in_market_hours(now_ist):
+        payload = {"status": "outside_market_hours"}
+        _send_telegram(_format_tick_message(now_ist, payload))
+        return jsonify(payload)
 
     index_token, all_options = _load_instruments_once_per_day()
     if not index_token:
@@ -273,15 +345,18 @@ def tick():
         }
         tick_log.append({"selected_entry": best, "order": order_res})
 
-    return jsonify({
+    payload = {
         "status": "tick_complete",
         "nifty_index_token": index_token,
         "nifty_ltp": nifty_ltp,
         "candidates_watched": len(candidates),
         "results": tick_log,
-    })
+    }
+    _send_telegram(_format_tick_message(now_ist, payload))
+    return jsonify(payload)
 
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
+    
