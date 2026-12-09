@@ -354,20 +354,14 @@ def tick():
     }
     _send_telegram(_format_tick_message(now_ist, payload))
 
-    compact_results = [
-        item for item in tick_log
-        if item.get("signal") != "HOLD" or "selected_entry" in item or "error" in item
-    ]
     return jsonify({
         "status": "tick_complete",
         "nifty_ltp": nifty_ltp,
-        "candidates_watched": len(candidates),
-        "actionable_count": len(compact_results),
-        "results": compact_results,
+        "watched": len(candidates),
     })
 
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
-    
+        
